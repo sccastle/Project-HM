@@ -278,6 +278,10 @@ a { color: var(--blue-press); }
   line-height: 1;
 }
 .mini-task.done .mini-tick { background: var(--blue); border-color: var(--blue); color: #fff; }
+/* 首页的勾选框是真按钮，给足点击面积 */
+button.mini-tick { cursor: pointer; padding: 0; }
+button.mini-tick:active { transform: scale(0.92); }
+.mini-tick.starred { background: #ffd23f; font-size: 11px; cursor: default; }
 .mini-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .mini-task.done .mini-text { text-decoration: line-through; color: var(--ink-2); }
 .mini-tag {
@@ -1112,8 +1116,8 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 window.APP = {
   name: 'HM',
   fullName: 'HM · 家长端作业管家',
-  version: '1.5.2',
-  buildDate: '2026-09-13'
+  version: '1.6.0',
+  buildDate: '2026-09-19'
 };
 
 ;
@@ -1609,6 +1613,16 @@ window.Store = (function () {
     return out;
   }
 
+  /* 周末没作业，所以周六 / 周日打开时默认停在上一个周五，
+     周一起恢复成当天。想看周末仍然可以手动往后翻。 */
+  function defaultDateKey(key) {
+    var k = key || todayKey();
+    var day = fromKey(k).getDay(); // 0 周日，6 周六
+    if (day === 6) return shiftKey(k, -1);
+    if (day === 0) return shiftKey(k, -2);
+    return k;
+  }
+
   /* 从 a 到 b 相差几天（正数表示 b 在后面） */
   function daysBetween(a, b) {
     var d1 = fromKey(a), d2 = fromKey(b);
@@ -1831,6 +1845,7 @@ window.Store = (function () {
     deleteMathKnowledge: deleteMathKnowledge,
     saveWordRecord: saveWordRecord,
     getSpanTasks: getSpanTasks,
+    defaultDateKey: defaultDateKey,
     daysBetween: daysBetween,
     daysLeft: daysLeft,
     dueLabel: dueLabel,
@@ -2708,7 +2723,7 @@ window.Views = (function () {
     view = document.getElementById('view');
     topbarEl = document.getElementById('topbar');
     esc = UI.esc;
-    state.date = Store.todayKey();
+    state.date = Store.defaultDateKey(Store.todayKey());
     var t = Store.fromKey(state.date);
     state.calMonth = { y: t.getFullYear(), m: t.getMonth() };
 
@@ -2827,6 +2842,12 @@ window.Views = (function () {
 
   var TASK_GROUP_TAG = { parent: '家长', reminder: '提醒' };
 
+  function footText(n) {
+    return '共 ' + n.total + ' 项' +
+      (n.done ? ' · 已完成 ' + n.done : '') +
+      (n.done >= n.total ? ' · 全部搞定 🎉' : '');
+  }
+
   function courseCardHTML(c, rec, spanCount) {
     var n = taskCounts(rec);
     var raw = (rec && rec.rawText || '').trim();
@@ -2841,13 +2862,18 @@ window.Views = (function () {
       body = '<div class="course-tasks">' + tasks.map(function (t) {
         var tag = TASK_GROUP_TAG[t.type]
           ? '<span class="mini-tag ' + esc(t.type) + '">' + TASK_GROUP_TAG[t.type] + '</span>' : '';
-        return '<div class="mini-task' + (t.completed ? ' done' : '') + '">' +
-          '<span class="mini-tick" aria-hidden="true">' + (t.completed ? '✓' : '') + '</span>' +
+        // 阶段性作业已经置顶了，这里只标个星，完成走置顶那边的长按菜单
+        var mark = t.due
+          ? '<span class="mini-tick starred" aria-hidden="true">★</span>'
+          : '<button class="mini-tick" data-home-tick="' + esc(t.id) +
+            '" data-home-course="' + esc(c.id) + '" aria-label="完成">' +
+            (t.completed ? '✓' : '') + '</button>';
+        return '<div class="mini-task' + (t.completed ? ' done' : '') + '" data-mini-row="' +
+          esc(t.id) + '">' + mark +
           '<span class="mini-text">' + esc(t.text) + tag + '</span></div>';
       }).join('') + '</div>' +
-        '<div class="course-foot">共 ' + n.total + ' 项' +
-        (n.done ? ' · 已完成 ' + n.done : '') +
-        (n.done >= n.total ? ' · 全部搞定 🎉' : '') + '</div>';
+        '<div class="course-foot" data-foot="' + esc(c.id) + '" data-span-note="' +
+        esc(spanNote) + '">' + footText(n) + spanNote + '</div>';
     } else if (raw) {
       body = '<div class="course-raw">' + esc(raw) + '</div>' +
         '<div class="course-foot">已存原文，还没整理成清单 · 点开用 AI 整理' + spanNote + '</div>';
@@ -3004,6 +3030,26 @@ window.Views = (function () {
       b.onkeydown = function (e) {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
       };
+    });
+
+    // 首页直接勾选：不跳转、不整页重绘，只改这一行和卡片底部的计数
+    view.querySelectorAll('[data-home-tick]').forEach(function (b) {
+      b.onclick = async function (e) {
+        e.stopPropagation();                       // 别把点击冒泡成「打开课程」
+        var rec = await Store.getRecord(state.date, b.dataset.homeCourse);
+        if (!rec) return;
+        var t = (rec.tasks || []).filter(function (x) { return x.id === b.dataset.homeTick; })[0];
+        if (!t) return;
+        t.completed = !t.completed;                // 只写本地，不调用 AI
+        await Store.saveRecord(rec);
+
+        b.textContent = t.completed ? '✓' : '';
+        var row = b.closest('.mini-task');
+        if (row) row.classList.toggle('done', t.completed);
+        var foot = view.querySelector('[data-foot="' + b.dataset.homeCourse + '"]');
+        if (foot) foot.textContent = footText(taskCounts(rec)) + (foot.dataset.spanNote || '');
+      };
+      b.onkeydown = function (e) { e.stopPropagation(); };
     });
     var gc = view.querySelector('[data-act="go-courses"]');
     if (gc) gc.onclick = function () { Router.go('/courses'); };
