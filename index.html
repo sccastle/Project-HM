@@ -630,6 +630,19 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 }
 .cal-toggle svg { width: 18px; height: 18px; }
 .cal-toggle .chev { margin-left: auto; font-size: 13px; }
+.hm-date-actions { display:flex; gap:10px; max-width:460px; width:100%; }
+.hm-date-actions button { min-height:44px; }
+.hm-snapshot { flex:none; width:auto; justify-content:center; color:#06405c; background:#dff6ff; box-shadow:2px 2px 0 var(--ink); }
+.hm-snapshot:active { transform:translate(1px,1px); box-shadow:none; }
+@media(max-width:370px) {
+  .hm-date-actions button { font-size:13px; gap:5px; padding:8px; }
+}
+.hm-preview { display:flex; flex-direction:column; max-height:calc(82vh - 42px - var(--sab)); max-height:calc(82dvh - 42px - var(--sab)); }
+.hm-preview-title { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+.hm-preview-title button { color:#06405c; font-weight:700; padding:8px; }
+.hm-preview-scroll { overflow:auto; min-height:0; overscroll-behavior:contain; border:1px solid #d1d8dd; border-radius:12px; }
+.hm-preview-scroll img { display:block; width:100%; }
+.hm-preview a { text-decoration:none; }
 .cal-toggle.on { background: var(--blue-wash); }
 .cal-panel {
   border: 2px solid var(--ink);
@@ -986,7 +999,7 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
   .content:not(.today):not(.kp):not(.pane) .input-row { max-width: 560px; }
   .btn.block { max-width: 420px; margin-left: auto; margin-right: auto; }
   /* 注意：网格子项一旦有 auto 外边距就不再拉伸，这里必须显式给宽度 */
-  .date-strip, .range-bar, .cal-toggle { width: 100%; max-width: 460px; }
+  .date-strip, .range-bar { width: 100%; max-width: 460px; }
   .cal-panel { max-width: 520px; }
   .pin-wrap { max-width: 640px; }
   .seg { max-width: 420px; }
@@ -1206,8 +1219,8 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 window.APP = {
   name: 'HM',
   fullName: 'HM · 家长端作业管家',
-  version: '1.7.0',
-  buildDate: '2026-12-20'
+  version: '1.8.0',
+  buildDate: '2026-12-21'
 };
 
 ;
@@ -3267,6 +3280,200 @@ window.Views = (function () {
   }
 
 
+  function orderedTasks(rec) {
+    const order = { student: 0, parent: 1, reminder: 2 };
+    return ((rec && rec.tasks) || []).slice().sort((a,b)=>(order[a.type] || 0)-(order[b.type] || 0));
+  }
+
+  // 从所选日期的完整记录排版，避免屏幕大小、滚动位置和卡片折叠造成截断。
+  async function snapshotSections(date, courses) {
+    if (!courses.length) return [];
+    await hmWrites;
+    const pins = await Store.getSpanTasks(courses[0].gradeId, {unfinishedOnly:true});
+    const sections = [];
+    for (const course of courses) {
+      const rec = await Store.getRecord(date, course.id);
+      const rows = orderedTasks(rec);
+      if (!rows.length && rec && (rec.rawText || '').trim()) {
+        rows.push({type:'raw', text:rec.rawText.trim()});
+      }
+      // 本日布置的任务已经在清单中。历史快照不带入之后布置的任务。
+      pins.filter(p=>p.courseId===course.id && p.date<date &&
+        (p.due>=date || date===Store.todayKey())).forEach(p=>{
+        rows.push({...p.task, assigned:p.date});
+      });
+      if (rows.length) sections.push({name:course.name, rows});
+    }
+    return sections;
+  }
+
+  async function snapshotPNG(date, sections) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const ink = '#152636', blue = '#006b92', gold = '#ffce37';
+    const font = (size, weight=400)=>weight+' '+size+'px system-ui, sans-serif';
+    // 保留手动换行，英文尽量在词间断行，超长单词逐字拆分。
+    function wrap(text) {
+      ctx.font = font(16);
+      const lines = [];
+      for (const paragraph of String(text).split(/\r\n?|\n/)) {
+        let line = '';
+        const add = token=>{
+          if (line && ctx.measureText(line+token).width>278) {
+            lines.push(line.trimEnd());
+            line = '';
+          }
+          if (line || token.trim()) line += token;
+        };
+        for (const token of paragraph.match(/[（《【“「]*(?:[\p{Script=Latin}\p{M}\d'’-]+|.)[，。、；：？！）》】”」,.!?]*/gu) || []) {
+          if (ctx.measureText(token).width>278) Array.from(token).forEach(add);
+          else add(token);
+        }
+        lines.push(line);
+      }
+      return lines;
+    }
+
+    // 以 360 逻辑像素排版。先量高再绘图，极长清单降低倍率，避免手机画布超限。
+    let height = 100, total = 0, done = 0;
+    const cards = sections.map(section=>{
+      const top = height;
+      height += 44;
+      const rows = section.rows.map(t=>{
+        const y = height, note = t.type==='reminder', raw = t.type==='raw';
+        if (!note && !raw) { total++; if (t.completed) done++; }
+        const prefix = note?(/^提醒/.test(t.text)?'':'提醒 · '):raw?'原文 · ':t.type==='parent'?'家长 · ':'';
+        const lines = wrap(prefix+t.text);
+        height += lines.length*24 + 20 + (t.needsSignature?28:0) + (t.due?22:0);
+        return {t,y,lines,note,raw};
+      });
+      const h = height-top;
+      height += 14;
+      return {name:section.name,top,h,rows};
+    });
+    height += 6;
+    const scale = Math.min(3, 15000/height, Math.sqrt(14000000/(360*height)));
+    canvas.width = Math.floor(360*scale);
+    canvas.height = Math.ceil(height*scale);
+    ctx.scale(scale,scale);
+    ctx.textBaseline = 'middle';
+    function box(x,y,w,h,r,fill,stroke) {
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(x,y,w,h,r);
+      else ctx.rect(x,y,w,h);
+      ctx.fillStyle = fill;
+      ctx.fill();
+      if (stroke) { ctx.strokeStyle=stroke; ctx.lineWidth=1.5; ctx.stroke(); }
+    }
+    function label(text,x,y,size,color=ink,bold=false,max=340) {
+      ctx.fillStyle=color;
+      ctx.font=font(size,bold?700:400);
+      ctx.fillText(text,x,y,max);
+    }
+    ctx.fillStyle='#f6f4ee';
+    ctx.fillRect(0,0,360,height);
+    ctx.fillStyle='#074966';
+    ctx.fillRect(0,0,360,84);
+    label('小萄的作业',18,28,22,'#fff',true);
+    label(date.slice(0,4)+'年'+Store.humanDate(date).split(' · ').pop(),19,60,14,'#dcf6ff');
+    if (total) {
+      box(233,25,110,34,17,gold);
+      ctx.textAlign='center';
+      label('已完成 '+done+' / '+total,288,42,14,ink,true,96);
+      ctx.textAlign='left';
+    }
+    for (const {name,top,h,rows} of cards) {
+      box(16,top+3,332,h,14,ink);
+      box(14,top,332,h,14,'#fff',ink);
+      box(28,top+14,6,17,3,gold);
+      label(name,43,top+23,17,ink,true,284);
+      for (const {t,y,lines,note,raw} of rows) {
+        ctx.fillStyle='#e1e6e8';
+        ctx.fillRect(28,y,304,1);
+        const color = note?'#a33e26':raw?blue:t.completed?'#48665f':ink;
+        if (note || raw) {
+          box(28,y+14,16,16,8,note?'#ffebe2':'#dff6ff');
+          label(note?'!':'i',34,y+22,13,color,true);
+        } else {
+          box(29,y+15,14,14,4,t.completed?'#08735f':'#fff',t.completed?'#08735f':'#748695');
+          if (t.completed) {
+            ctx.beginPath(); ctx.moveTo(32,y+22); ctx.lineTo(35,y+25); ctx.lineTo(40,y+19);
+            ctx.lineWidth=2; ctx.strokeStyle='#fff'; ctx.stroke();
+          }
+        }
+        let cy=y+22;
+        for (const line of lines) {
+          label(line,54,cy,16,color,false,278);
+          cy+=24;
+        }
+        if (t.needsSignature) {
+          box(54,cy-10,88,23,6,'#e4f6fc');
+          label(t.childDone?'小萄已完成':'小萄待完成',65,cy+2,13,blue,true);
+          box(149,cy-10,88,23,6,'#fff4cf');
+          label(t.parentSigned?'家长已签字':'家长待签字',160,cy+2,13,'#795500',true);
+          cy+=28;
+        }
+        if (t.due) {
+          const from = t.assigned ? Store.shortDate(t.assigned)+' 布置 · ' : '';
+          label(from+t.due+' 截止',54,cy,13,'#965319',true,278);
+        }
+      }
+    }
+    const blob = await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+    canvas.width=canvas.height=0;
+    if (!blob) throw Error('PNG encoding failed');
+    return blob;
+  }
+
+  function previewSnapshot(date, blob) {
+    const name = '小萄作业-'+date+'.png';
+    let file;
+    try {
+      if (navigator.share && navigator.canShare) {
+        const png = new File([blob],name,{type:'image/png'});
+        if (navigator.canShare({files:[png]})) file=png;
+      }
+    } catch (_) { /* 不支持文件分享时仍可下载 */ }
+    const url = URL.createObjectURL(blob);
+    UI.openSheet(`<div class="hm-preview">
+      <div class="hm-preview-title"><h2>作业快照</h2><button type="button">关闭</button></div>
+      <div class="hm-preview-scroll"><img alt="所选日期的完整作业清单"></div>
+      <div class="sheet-actions"><a class="btn ${file?'ghost':'dark'}">保存图片</a>
+        ${file?'<button class="btn dark">分享图片</button>':''}</div></div>`, root=>{
+      root.scrollTop=0;
+      root.querySelector('img').src=url;
+      const save = root.querySelector('a');
+      save.href=url;
+      save.download=name;
+      const close = root.querySelector('button');
+      close.onclick=UI.closeSheet;
+      close.focus({preventScroll:true});
+      UI.onSheetClose(()=>URL.revokeObjectURL(url));
+      if (file) root.querySelector('.sheet-actions button').onclick=async()=>{
+        try { await navigator.share({files:[file]}); }
+        catch (e) { if (e.name!=='AbortError') UI.toast('无法直接分享，请先保存图片'); }
+      };
+    });
+  }
+
+  async function showSnapshot(button, date, courses) {
+    button.disabled=true;
+    UI.loading(true,'正在生成作业快照…');
+    try {
+      const sections = await snapshotSections(date,courses);
+      if (!sections.length) { UI.toast('这一天还没有可生成快照的作业'); return; }
+      const blob = await snapshotPNG(date,sections);
+      if (button.isConnected && state.date===date) previewSnapshot(date,blob);
+    } catch (err) {
+      console.error(err);
+      UI.toast('快照生成失败，请重试或更新浏览器');
+    } finally {
+      button.disabled=false;
+      UI.loading(false);
+    }
+  }
+
+
   function taskCounts(rec) {
     const tasks=(rec && rec.tasks)||[];
     const actual=tasks.filter(t=>t.type!=='reminder');
@@ -3285,10 +3492,7 @@ window.Views = (function () {
     var body;
 
     if (n.total || n.notes) {
-      var order = { student: 0, parent: 1, reminder: 2 };
-      var tasks = rec.tasks.slice().sort(function (a, b) {
-        return (order[a.type] == null ? 0 : order[a.type]) - (order[b.type] == null ? 0 : order[b.type]);
-      });
+      var tasks = orderedTasks(rec);
       body = '<div class="course-tasks">' + tasks.map(function (t) {
         if(t.needsSignature) return '<div class="mini-task hm-pair-row'+(t.completed?' done':'')+'">'+hmPair(t,c.id)+'</div>';
         if(t.type==='reminder')return '<div class="hm-note"><span class="mini-tag reminder">提醒</span>'+esc(t.text)+'</div>';
@@ -3398,9 +3602,10 @@ window.Views = (function () {
     });
 
     var html = spanPinHTML(spans, courseMap) + dateStripHTML(state.date) +
-      '<button class="cal-toggle' + (state.calOpen ? ' on' : '') + '" data-act="toggle-cal">' +
+      '<div class="hm-date-actions"><button class="cal-toggle' + (state.calOpen ? ' on' : '') + '" data-act="toggle-cal">' +
       UI.icon('calendar') + '<span>按日历选日期</span><span class="chev">' +
       (state.calOpen ? '▴' : '▾') + '</span></button>' +
+      '<button class="cal-toggle hm-snapshot" id="hm-snapshot"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 6h4l2-3h6l2 3h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="4"/></svg>作业快照</button></div>' +
       (await calendarPanelHTML(grade));
 
     html += '<button class="hm-import" id="hm-import"><span class="hm-scan">'+hmScanner+'</span><span><strong>智能导入作业</strong><small>上传截图或粘贴文字，一次整理四科</small></span><span class="hm-go">›</span></button>';
@@ -3419,6 +3624,7 @@ window.Views = (function () {
     }
 
     view.innerHTML = '<div class="content today">' + html + '</div>';
+    view.querySelector('#hm-snapshot').onclick=e=>showSnapshot(e.currentTarget,state.date,courses);
     view.querySelector('#hm-import').onclick=()=>hmImport(courses);
     bindPairs(view,true);
     bindDateStrip(view, today);
