@@ -1183,6 +1183,26 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
   .hm-flow .hm-fields select[data-k="ix"] {flex:0 0 100%}
 }
 
+
+/* HM 1.9 */
+.today .hm-import{margin-bottom:11px}
+.hc-actions,.hc-roles{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 17px}
+.hc-actions .btn,.hc-roles .btn{padding:10px 4px;font-size:14px;min-height:45px;line-height:1.3}
+.hc-actions svg{width:20px;height:20px;flex:none}
+#hc-send{background:#fff}
+#hc-receive,.hc-roles [aria-pressed=true]{background:#daf3ff;color:#07435f}
+.hc-panel .field{margin:12px 0}
+.hc-panel .field input{font-size:16px;width:100%}
+.hc-panel,.hc-info,.hc-task{overflow-wrap:anywhere}
+.hc-info{background:#e4f6ff;border:1px solid #acd8ec;border-radius:12px;padding:12px;line-height:1.65;color:#144b64;margin:10px 0}
+.hc-info a{color:#095377;font-weight:700;text-decoration:underline;display:inline-block;padding-bottom:6px}
+.hc-task{padding:8px 0;line-height:1.65;font-size:16px;white-space:pre-line}
+.hc-task span{display:inline-block;font-size:12px;background:#e4f6ff;color:#144b64;border-radius:6px;padding:2px 6px;margin-right:5px;font-weight:700}
+.hc-task small{color:#735313}
+.hc-panel .hm-error:not(:empty){margin-top:12px;padding:10px;border-radius:10px;background:#fff1e9}
+#hc-day{width:auto;max-width:100%;font-size:16px}
+@media(max-width:355px){.hc-actions .btn{font-size:13px;gap:3px}.hc-actions svg{width:16px}}
+
 </style>
 </head>
 <body>
@@ -1219,8 +1239,8 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 window.APP = {
   name: 'HM',
   fullName: 'HM · 家长端作业管家',
-  version: '1.8.0',
-  buildDate: '2026-12-21'
+  version: '1.9.0',
+  buildDate: '2026-12-26'
 };
 
 ;
@@ -3093,15 +3113,311 @@ window.Views = (function () {
     if(urls.reduce((n,s)=>n+s.length,0)>42*1024*1024)throw Error('图片数据较大，请分批导入。');
     return urls;
   }
-  function hmImport(courses){
-    const courseKind=c=>{
+  function courseKind(c){
       if(/pbl/i.test(c.name))return 'pbl';
       if(/语文/.test(c.name))return 'chinese';
       if(/数学/.test(c.name))return 'math';
       if(c.type==='pbl')return 'pbl';
       if(/英语|english/i.test(c.name))return 'english';
       return c.type;
-    };
+  }
+
+  // HM 1.9. Cloud transfer is explicit. No AI request, backup or service worker cache.
+  const hmCloud=(()=>{
+    const directory='/contents/hm/v1', branch='main';
+    const labels=['语文','数学','英语','PBL 英语'];
+    const validDate=d=>typeof d==='string' && /^\d{4}-\d\d-\d\d$/.test(d) && Store.toKey(Store.fromKey(d))===d;
+    const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
+    const encode=s=>new TextEncoder().encode(s);
+    const decode=b=>new TextDecoder('utf-8',{fatal:true}).decode(b);
+    let temporary=null;
+    // Separate device storage, not part of the app's exportable stores.
+    async function vault(value){
+      const writing=arguments.length>0;
+      if(!window.indexedDB){if(value)throw Error('无法记住此设备，请取消勾选后再试。');return null;}
+      const db=await new Promise((resolve,reject)=>{
+        const req=indexedDB.open('hm-cloud-device',1);
+        req.onupgradeneeded=()=>req.result.createObjectStore('account');
+        req.onsuccess=()=>resolve(req.result);
+        req.onerror=()=>reject(Error('无法打开设备存储。'));
+      });
+      try{
+        return await new Promise((resolve,reject)=>{
+          const tx=db.transaction('account',writing?'readwrite':'readonly'),os=tx.objectStore('account');
+          const req=!writing?os.get('github'):value?os.put(value,'github'):os.delete('github');
+          tx.oncomplete=()=>resolve(req.result);
+          tx.onabort=()=>reject(Error('无法保存连接，请检查浏览器存储。'));
+        });
+      }finally{db.close();}
+    }
+    async function saveAccount(a,remember){
+      if(!remember){await vault(null);temporary=a;return;}
+      check(window.crypto?.subtle,'当前环境不能安全保存连接，请取消勾选后再试。');
+      const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+      const iv=crypto.getRandomValues(new Uint8Array(12));
+      const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,encode(a.token));
+      await vault({repo:a.repo,role:a.role,iv,data,key});
+      temporary=null;
+    }
+    async function account(){
+      if(temporary)return temporary;
+      const a=await vault();
+      if(!a)return null;
+      const token=decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:a.iv},a.key,a.data));
+      return {token,repo:a.repo,role:a.role};
+    }
+    function validRepo(v){return /^[a-zA-Z0-9-]+\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(v);}
+    async function api(a,path,body,optional=false){
+      check(validRepo(a.repo),'请检查仓库名称。');
+      check(location.protocol==='https:'||['localhost','127.0.0.1'].includes(location.hostname),'请使用 HTTPS 版作业管家连接云端。');
+      const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),18000);
+      const headers={Authorization:'Bearer '+a.token,Accept:'application/vnd.github+json'};
+      if(body)headers['Content-Type']='application/json';
+      let res,raw;
+      try{
+        res=await fetch('https://api.github.com/repos/'+a.repo+path,{
+          headers,method:body?'PUT':'GET',body:body?JSON.stringify(body):undefined,
+          signal:ctrl.signal,cache:'no-store',referrerPolicy:'no-referrer',credentials:'omit',redirect:'error'
+        });
+        if(res.ok)raw=await res.text();
+      }catch(e){throw Error(body?'未能确认发送结果，请重新查看云端后再试。':'无法连接 GitHub，请检查网络后重试。');}
+      finally{clearTimeout(timer);}
+      if(optional&&res.status===404)return null;
+      if(res.status===401)throw Error('令牌无效或已过期，请重新连接。');
+      if(res.status===403||res.status===429)throw Error('访问受限，请检查 Contents '+(body?'读写':'读取')+'权限或稍后再试。');
+      if(res.status===404)throw Error('找不到私有仓库或 main 分支，请检查仓库名和令牌授权范围。');
+      if(res.status===409||res.status===422)throw Error('云端文件已变化或写入受限，请重新预览后再发送。');
+      check(res.ok,'GitHub 请求失败（'+res.status+'），请稍后重试。');
+      try{return JSON.parse(raw);}catch(e){throw Error('GitHub 返回的数据无法读取。');}
+    }
+    async function verify(a){
+      const info=await api(a,'');
+      check(info.private===true && info.full_name.toLowerCase()===a.repo.toLowerCase(),'仅允许连接指定的私有仓库。');
+      check(info.default_branch===branch,'请使用默认分支为 main 的作业仓库。');
+    }
+    function sheet(html,bind){
+      UI.openSheet('<div class="hm-flow hc-panel">'+html+'<div class="hm-error" role="alert"></div></div>',root=>{
+        root.scrollTop=0;
+        bind(s=>root.querySelector(s),root);
+      });
+    }
+    async function run(msg,fn){
+      UI.loading(true,msg);
+      try{await fn();}
+      catch(e){
+        const error=document.querySelector('.hc-panel .hm-error');
+        const message=e instanceof Error?e.message:'操作失败，请重试。';
+        if(error){error.textContent=message;error.scrollIntoView({block:'nearest'});}
+        else sheet(`<h2>云端作业</h2><p class="hm-note">${esc(message)}</p>
+          <div class="sheet-actions"><button class="btn ghost" id="hc-close">关闭</button><button class="btn primary" id="hc-config">连接设置</button></div>`,$=>{
+            $('#hc-close').onclick=UI.closeSheet;$('#hc-config').onclick=()=>setup();
+          });
+      }finally{UI.loading(false);}
+    }
+    async function setup(next){
+      let old;
+      try{old=await account();}catch(e){}
+      const role=old?.role||next||'receive';
+      sheet(`<h2>连接云端作业</h2>
+        <p class="hint">${old?'已连接 · '+esc(old.repo)+(temporary?' · 仅本次':' · 已记住'):'两端使用同一个 GitHub 私有仓库，分开授权。'}</p>
+        <div class="hc-roles"><button class="btn" id="hc-phone">手机 · 发送</button><button class="btn" id="hc-pad">Pad · 收取</button></div>
+        <div class="field"><label for="hc-repo">私有仓库</label><input id="hc-repo" type="text" autocapitalize="none" spellcheck="false" placeholder="用户名/仓库名" value="${esc(old?.repo||'')}"></div>
+        <div class="hc-info"><a id="hc-link" target="_blank" rel="noopener noreferrer">创建 GitHub 精细授权令牌 ↗</a>
+        <div id="hc-help"></div></div>
+        <div class="field"><label for="hc-token">GitHub 令牌</label><input id="hc-token" type="password" autocomplete="off" placeholder="${old?'输入新令牌以重新连接':'粘贴 github_pat_ 开头的令牌'}"></div>
+        <label class="hm-check"><input type="checkbox" id="hc-remember">在这台私人设备上记住连接</label>
+        <p class="hint">记住后，浏览器会保存令牌和本机密钥。同站点的其他页面也可能访问。令牌不随作业或备份导出。</p>
+        <div class="sheet-actions"><button class="btn ghost" id="hc-close">取消</button><button class="btn primary" id="hc-connect">验证并连接</button></div>
+        ${old?'<button class="hm-link" id="hc-forget">断开并清除此设备的连接</button>':''}`, $=>{
+        let selected;
+        function choose(r){
+          selected=r;
+          const phone=r==='send';
+          $('#hc-phone').setAttribute('aria-pressed',String(phone));
+          $('#hc-pad').setAttribute('aria-pressed',String(!phone));
+          $('#hc-link').href='https://github.com/settings/personal-access-tokens/new?name=HM-'+(phone?'Phone':'Pad')+'&contents='+(phone?'write':'read');
+          $('#hc-help').textContent='选 Only select repositories，只勾作业私有仓库。Contents 选 '+(phone?'Read and write（读写）。':'Read-only（只读）。');
+        }
+        choose(role);
+        $('#hc-phone').onclick=()=>choose('send');
+        $('#hc-pad').onclick=()=>choose('receive');
+        $('#hc-close').onclick=UI.closeSheet;
+        if(old)$('#hc-forget').onclick=()=>run('正在断开…',async()=>{
+          await saveAccount(null,false);UI.closeSheet();UI.toast('已清除此设备的连接');
+        });
+        $('#hc-connect').onclick=()=>run('正在验证私有仓库…',async()=>{
+          const repo=$('#hc-repo').value.trim(),token=$('#hc-token').value.trim();
+          check(validRepo(repo),'请按 用户名/仓库名 填写。');
+          check(/^github_pat_[A-Za-z0-9_]+$/.test(token),'请使用 GitHub 精细授权令牌。');
+          const a={repo,token,role:selected},remember=$('#hc-remember').checked;
+          await verify(a);
+          await api(a,'/contents?ref=main');
+          await saveAccount(a,remember);
+          UI.closeSheet();
+          if(next===selected)await start(selected,a);
+          else UI.toast('已连接，可在首页'+(selected==='send'?'发送':'收取')+'作业');
+        });
+      });
+    }
+
+
+    function courseFor(courses,key){
+      const matches=courses.filter(c=>courseKind(c)===key);
+      const name=labels[hmKinds.indexOf(key)];
+      check(matches.length===1,'请先在设置中'+(matches.length?'解决重复课程':'补齐课程')+'「'+name+'」。');
+      return matches[0];
+    }
+    function validate(p,date){
+      const bad='云端格式或日期不符，已停止操作。';
+      check(p?.schema==='hm-day-1'&&validDate(date)&&p.date===date&&Array.isArray(p.tasks)&&p.tasks.length>0&&p.tasks.length<=250,bad);
+      const ids=new Set();
+      for(const t of p.tasks){
+        check(t&&hmKinds.includes(t.course)&&hmTypes.includes(t.kind)&&typeof t.text==='string'&&t.text.trim()&&t.text.length<=5000&&
+          typeof t.id==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(t.id)&&!ids.has(t.id)&&(!t.due||validDate(t.due)),bad);
+        ids.add(t.id);
+      }
+      check(encode(JSON.stringify(p)).length<300000,'单日作业内容过大。');
+      return p;
+    }
+    async function collect(date,courses){
+      const tasks=[];
+      await hmWrites;
+      for(const course of hmKinds){
+        if(!courses.some(c=>courseKind(c)===course))continue;
+        const rec=await Store.getRecord(date,courseFor(courses,course).id);
+        for(const t of rec?.tasks||[])tasks.push({course,id:t.id,text:t.text,kind:hmType(t),due:t.due||''});
+      }
+      check(tasks.length,'这一天没有已保存的四科任务。请先导入并确认保存，或选择其他日期。');
+      return validate({schema:'hm-day-1',date,tasks},date);
+    }
+    const path=date=>directory+'/'+date+'.json';
+    async function read(a,date){
+      const obj=await api(a,path(date)+'?ref=main',null,true);
+      if(!obj)return null;
+      check(obj.type==='file'&&obj.encoding==='base64'&&obj.size<=300000&&obj.sha,'无法读取这份云端作业。');
+      let packet;
+      try{packet=JSON.parse(decode(Uint8Array.from(atob(obj.content),c=>c.charCodeAt(0))));}
+      catch(e){throw Error('作业文件损坏，请在手机上检查。');}
+      return {packet:validate(packet,date),sha:obj.sha};
+    }
+    function summary(packet,status=[]){
+      return hmKinds.map((k,i)=>{
+        const rows=packet.tasks.map((t,j)=>t.course===k?`<div class="hc-task"><span>${esc(status[j]||hmLabels[hmTypes.indexOf(t.kind)])}</span>${esc(t.text)}${t.kind!=='student'&&status[j]?'<small> · '+hmLabels[hmTypes.indexOf(t.kind)]+'</small>':''}${t.due?'<small> · '+esc(t.due)+' 截止</small>':''}</div>`:'').join('');
+        return rows?`<div class="hm-title"><b>${labels[i]}</b></div>${rows}`:'';
+      }).join('');
+    }
+    async function send(a,date,courses){
+      const packet=await collect(date,courses),previous=await read(a,date);
+      const same=previous && JSON.stringify(packet)===JSON.stringify(previous.packet);
+      sheet(`<h2>发送到 Pad</h2>
+        <p class="hint">${date} · ${packet.tasks.length} 条 · ${esc(a.repo)}</p>
+        <div class="hc-info">仅发送下方任务。截图、老师原文和勾选进度留在本机。GitHub 会保留提交历史。</div>
+        ${same?'<p class="hm-state">云端已有相同内容，Pad 可直接收取。</p>':previous?'<div class="hm-note">云端当天已有 '+previous.packet.tasks.length+' 条。发送会替换这一天的云端清单，Pad 已收取的任务不会自动删除。</div>':''}
+        ${summary(packet)}
+        <div class="sheet-actions hm-bottom"><button class="btn ghost" id="hc-close">${same?'完成':'取消'}</button>
+        ${same?'':'<button id="hc-push" class="btn primary">'+(previous?'更新云端清单':'确认发送')+'</button>'}</div>`,$=>{
+        $('#hc-close').onclick=UI.closeSheet;
+        if(!same)$('#hc-push').onclick=()=>run('正在发送并回读…',async()=>{
+          check((await account())?.token===a.token,'设备连接已变更，请重新打开。');
+          await verify(a);
+          const content=btoa(Array.from(encode(JSON.stringify(packet)),b=>String.fromCharCode(b)).join(''));
+          const saved=await api(a,path(date),{message:'HM '+date,branch,content,...(previous?{sha:previous.sha}:{})});
+          const result=await read(a,date);
+          check(result&&result.sha===saved.content?.sha&&JSON.stringify(result.packet)===JSON.stringify(packet),'写入后未能核对，请重新打开「发送」查看状态。');
+          UI.closeSheet();UI.toast(date+' 已发送 '+packet.tasks.length+' 条，Pad 可收取');
+        });
+      });
+    }
+    // Match independent devices by course type. Local flags are authoritative.
+    async function plan(packet,courses){
+      await hmWrites;
+      const records=[],status=[],map=new Map(),dirty=new Set();
+      let added=0,changed=0;
+      for(const item of packet.tasks){
+        const c=courseFor(courses,item.course);
+        if(!map.has(c.id)){
+          const rec=JSON.parse(JSON.stringify(await Store.ensureRecord(packet.date,c)));
+          map.set(c.id,rec);
+        }
+        const rec=map.get(c.id);
+        const key=s=>s.normalize('NFKC').replace(/\s+/g,' ').trim();
+        const existing=rec.tasks.find(t=>t.hmSource===item.id||t.id===item.id);
+        const match=rec.tasks.find(t=>key(t.text)===key(item.text)&&hmType(t)===item.kind);
+        if(existing){
+          if(existing.text===item.text&&hmType(existing)===item.kind&&(existing.due||'')===(item.due||'')){
+            status.push('已收取');continue;
+          }
+          if(match&&match!==existing){status.push('保留本机');continue;}
+          if(hmType(existing)!==item.kind)hmSetType(existing,item.kind);
+          existing.text=item.text;
+          if(item.due)existing.due=item.due;else delete existing.due;
+          changed++;status.push(existing.parentSigned?'更新 · 已签字':existing.completed||existing.childDone?'更新 · 已完成':'更新');
+        }else if(match){status.push('已存在');continue;}
+        else{
+          const task=hmTask(item.text,item.kind);
+          task.hmSource=item.id;
+          if(item.due)task.due=item.due;
+          rec.tasks.push(task);added++;status.push('新增');
+        }
+        dirty.add(c.id);
+      }
+      for(const id of dirty)records.push(map.get(id));
+      return {records,status,added,changed};
+    }
+    async function receive(a,dates,date,courses){
+      const result=await read(a,date);
+      check(result,'未找到当天的云端作业，请重新收取。');
+      const packet=result.packet,preview=await plan(packet,courses);
+      const {added,changed,status}=preview,n=added+changed;
+      sheet(`<h2>收取云端作业</h2>
+        <div class="hm-line"><label for="hc-day">作业日期</label><select id="hc-day">${dates.map(d=>`<option value="${d}" ${d===date?'selected':''}>${d}</option>`).join('')}</select></div>
+        <div class="hc-info">${esc(state.grade.name)} · 共 ${status.length} 条　新增 ${added}　更新 ${changed}　保留 ${status.length-n}
+          <br>${n?'保留本机其他任务和已有进度，不再调用 AI。':'本机已有这些任务，无需重复导入。'}</div>
+        ${changed?'<div class="hm-note">标有「更新」的任务会按手机内容修改，请核对已完成或签字的项目。手机删除的任务会留在本机。</div>':''}
+        ${summary(packet,status)}
+        <div class="sheet-actions hm-bottom"><button class="btn ghost" id="hc-close">取消</button>
+        <button class="btn primary" id="hc-take">${n?'确认收取 '+n+' 条':'查看当天作业'}</button></div>`,$=>{
+        $('#hc-close').onclick=UI.closeSheet;
+        $('#hc-day').onchange=e=>{
+          const selected=e.target.value;e.target.value=date;
+          run('正在读取…',()=>receive(a,dates,selected,courses));
+        };
+        $('#hc-take').onclick=()=>run('正在保存到本机…',async()=>{
+          if(n){
+            check(DB.mode!=='memory','本机无法持久保存，请先允许浏览器存储。');
+            const fresh=await plan(packet,courses);
+            check(JSON.stringify(fresh.status)===JSON.stringify(status),'本机任务已变化，请重新收取。');
+            fresh.records.forEach(rec=>rec.updatedAt=Date.now());
+            await DB.bulkPut('dailyRecords',fresh.records,true);
+          }
+          state.date=date;
+          const d=Store.fromKey(date);
+          state.calMonth={y:d.getFullYear(),m:d.getMonth()};state.calOpen=false;
+          UI.closeSheet();await today();
+          UI.toast(n?'已收取 '+n+' 条作业':'已打开 '+date+' 作业');
+        });
+      });
+    }
+    async function start(role,a){
+      const date=state.date;
+      a=a||await account();
+      if(!a)return setup(role);
+      check(a.role===role,a.role==='receive'?'本机设为 Pad 收取端，请从手机发送。':'本机设为手机发送端，请在 Pad 上收取。');
+      check(state.grade,'请先设置年级。');
+      const courses=await Store.getCourses(state.grade.id);
+      await verify(a);
+      if(role==='send')return send(a,date,courses);
+      const list=await api(a,directory+'?ref=main',null,true);
+      const dates=(Array.isArray(list)?list:[]).filter(o=>o.type==='file'&&/^\d{4}-\d\d-\d\d\.json$/.test(o.name))
+        .map(o=>o.name.slice(0,10)).filter(validDate).sort().reverse();
+      check(dates.length,'还没有四科作业。请先在手机上保存拆分结果，点击「发送到 Pad」。');
+      await receive(a,dates,dates.includes(date)?date:dates[0],courses);
+    }
+    return {setup,open:role=>run('正在读取云端作业…',()=>start(role))};
+  })();
+
+
+  function hmImport(courses){
     const subjects=hmKinds.map(k=>courses.find(c=>courseKind(c)===k));
     if(subjects.some(s=>!s)){
       UI.toast('请先在设置中补齐语文、数学、常规英语和 PBL 英语课程。');return;
@@ -3610,6 +3926,10 @@ window.Views = (function () {
 
     html += '<button class="hm-import" id="hm-import"><span class="hm-scan">'+hmScanner+'</span><span><strong>智能导入作业</strong><small>上传截图或粘贴文字，一次整理四科</small></span><span class="hm-go">›</span></button>';
 
+    html += `<div class="hc-actions">
+      <button id="hc-send" class="btn"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10 21 3l-7 18-3-8-8-3Zm8 3L21 3"/></svg>发送到 Pad</button>
+      <button id="hc-receive" class="btn"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 17a5 5 0 0 1 0-10 7 7 0 0 1 13 3 4 4 0 0 1 0 7M12 11v10m-4-4 4 4 4-4"/></svg>收取云端作业</button>
+    </div>`;
     if (!courses.length) {
       html += emptyBox('先把老师加进来', '到 设置 → 课程 / 老师管理，添加语文、数学、英语等课程和对应老师。') +
         '<div class="spacer"></div><button class="btn primary block" data-act="go-courses">添加课程和老师</button>';
@@ -3626,6 +3946,8 @@ window.Views = (function () {
     view.innerHTML = '<div class="content today">' + html + '</div>';
     view.querySelector('#hm-snapshot').onclick=e=>showSnapshot(e.currentTarget,state.date,courses);
     view.querySelector('#hm-import').onclick=()=>hmImport(courses);
+    view.querySelector('#hc-send').onclick=()=>hmCloud.open('send');
+    view.querySelector('#hc-receive').onclick=()=>hmCloud.open('receive');
     bindPairs(view,true);
     bindDateStrip(view, today);
 
@@ -4663,6 +4985,7 @@ window.Views = (function () {
       '<button class="manage-row" style="width:100%;text-align:left" data-go="/courses">' +
       '<span class="m-main"><b>课程 / 老师管理</b><span>添加、编辑、排序、归档</span></span>' +
       '<span class="chev">›</span></button>' +
+      '<button class="manage-row" style="width:100%;text-align:left" id="hc-settings"><span class="m-main"><b>云端作业</b><span>手机发送 · Pad 收取 · 管理私有仓库连接</span></span><span class="chev">›</span></button>' +
       '<button class="manage-row" style="width:100%;text-align:left" data-go="/data">' +
       '<span class="m-main"><b>数据管理</b><span>JSON 导出 / 导入，换手机用</span></span>' +
       '<span class="chev">›</span></button>' +
@@ -4722,6 +5045,7 @@ window.Views = (function () {
       b.onclick = function () { Router.go(b.dataset.go); };
     });
 
+    view.querySelector('#hc-settings').onclick=()=>hmCloud.setup();
     var keyInput = view.querySelector('#s-key');
     view.querySelector('[data-act="toggle-key"]').onclick = function () {
       var showing = keyInput.type === 'text';
