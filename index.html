@@ -1199,6 +1199,10 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 .hc-task{padding:8px 0;line-height:1.65;font-size:16px;white-space:pre-line}
 .hc-task span{display:inline-block;font-size:12px;background:#e4f6ff;color:#144b64;border-radius:6px;padding:2px 6px;margin-right:5px;font-weight:700}
 .hc-task small{color:#735313}
+.hc-notice{background:#fff5d3;border-color:#e6ca7d;color:#533a06}
+.hc-notice label{line-height:1.6;cursor:pointer;padding:4px 0;font-size:15px}
+.hc-notice-text{white-space:pre-wrap;max-height:155px;overflow:auto;background:#fff;border-radius:7px;padding:8px;margin:5px 0}
+.hc-notice small{font-size:13px}
 .hc-panel .hm-error:not(:empty){margin-top:12px;padding:10px;border-radius:10px;background:#fff1e9}
 #hc-day{width:auto;max-width:100%;font-size:16px}
 @media(max-width:355px){.hc-actions .btn{font-size:13px;gap:3px}.hc-actions svg{width:16px}}
@@ -1239,7 +1243,7 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--b
 window.APP = {
   name: 'HM',
   fullName: 'HM · 家长端作业管家',
-  version: '1.9.0',
+  version: '1.9.1',
   buildDate: '2026-12-26'
 };
 
@@ -1390,6 +1394,32 @@ window.DB = (function () {
     for (var i = 0; i < values.length; i++) await put(store, values[i]);
   }
 
+  async function saveCloudDay(records,course){
+    if(!course)return bulkPut('dailyRecords',records,true);
+    if(mode==='idb'){
+      const tr=idb.transaction(['courses','dailyRecords'],'readwrite');
+      await new Promise((resolve,reject)=>{
+        tr.oncomplete=resolve;
+        tr.onabort=()=>reject(Error('收取失败，请检查本机存储空间。'));
+        tr.objectStore('courses').add(course);
+        const os=tr.objectStore('dailyRecords');
+        records.forEach(r=>os.put(r));
+      });
+      return;
+    }
+    if(mode!=='local')throw Error('请先允许本机存储。');
+    const old=localStorage.getItem(lsKey('courses'));
+    const list=lsRead('courses');
+    list[course.id]=course;
+    localStorage.setItem(lsKey('courses'),JSON.stringify(list));
+    try{await bulkPut('dailyRecords',records,true);}
+    catch(e){
+      if(old===null)localStorage.removeItem(lsKey('courses'));
+      else localStorage.setItem(lsKey('courses'),old);
+      throw e;
+    }
+  }
+
   async function remove(store, id) {
     if (mode === 'idb') {
       try { await wrap(tx(store, true).delete(id)); return; }
@@ -1423,6 +1453,7 @@ window.DB = (function () {
     get: get,
     put: put,
     bulkPut: bulkPut,
+    saveCloudDay: saveCloudDay,
     remove: remove,
     clear: clear,
     clearAll: clearAll,
@@ -3114,6 +3145,7 @@ window.Views = (function () {
     return urls;
   }
   function courseKind(c){
+      if(/班[务務]/.test(String(c.name||'').replace(/\s/g,'')))return 'class';
       if(/pbl/i.test(c.name))return 'pbl';
       if(/语文/.test(c.name))return 'chinese';
       if(/数学/.test(c.name))return 'math';
@@ -3125,7 +3157,9 @@ window.Views = (function () {
   // HM 1.9. Cloud transfer is explicit. No AI request, backup or service worker cache.
   const hmCloud=(()=>{
     const directory='/contents/hm/v1', branch='main';
-    const labels=['语文','数学','英语','PBL 英语'];
+    // Keep the four-subject OCR contract separate from the cloud list.
+    const cloudKinds=[...hmKinds,'class'];
+    const labels=['语文','数学','英语','PBL 英语','班务'];
     const validDate=d=>typeof d==='string' && /^\d{4}-\d\d-\d\d$/.test(d) && Store.toKey(Store.fromKey(d))===d;
     const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
     const encode=s=>new TextEncoder().encode(s);
@@ -3263,7 +3297,7 @@ window.Views = (function () {
 
     function courseFor(courses,key){
       const matches=courses.filter(c=>courseKind(c)===key);
-      const name=labels[hmKinds.indexOf(key)];
+      const name=labels[cloudKinds.indexOf(key)];
       check(matches.length===1,'请先在设置中'+(matches.length?'解决重复课程':'补齐课程')+'「'+name+'」。');
       return matches[0];
     }
@@ -3272,7 +3306,7 @@ window.Views = (function () {
       check(p?.schema==='hm-day-1'&&validDate(date)&&p.date===date&&Array.isArray(p.tasks)&&p.tasks.length>0&&p.tasks.length<=250,bad);
       const ids=new Set();
       for(const t of p.tasks){
-        check(t&&hmKinds.includes(t.course)&&hmTypes.includes(t.kind)&&typeof t.text==='string'&&t.text.trim()&&t.text.length<=5000&&
+        check(t&&cloudKinds.includes(t.course)&&hmTypes.includes(t.kind)&&typeof t.text==='string'&&t.text.trim()&&t.text.length<=5000&&
           typeof t.id==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(t.id)&&!ids.has(t.id)&&(!t.due||validDate(t.due)),bad);
         ids.add(t.id);
       }
@@ -3281,14 +3315,22 @@ window.Views = (function () {
     }
     async function collect(date,courses){
       const tasks=[];
+      let notice=null;
       await hmWrites;
-      for(const course of hmKinds){
+      for(const course of cloudKinds){
         if(!courses.some(c=>courseKind(c)===course))continue;
         const rec=await Store.getRecord(date,courseFor(courses,course).id);
         for(const t of rec?.tasks||[])tasks.push({course,id:t.id,text:t.text,kind:hmType(t),due:t.due||''});
+        // Only an explicit opt-in can turn the class note into a reminder.
+        if(course==='class'){
+          const text=(rec?.rawText||'').trim();
+          if(text&&!rec.tasks.some(t=>t.text.trim()===text)){
+            notice={course,id:'class_note_'+date,text,kind:'reminder',due:''};
+          }
+        }
       }
-      check(tasks.length,'这一天没有已保存的四科任务。请先导入并确认保存，或选择其他日期。');
-      return validate({schema:'hm-day-1',date,tasks},date);
+      check(tasks.length||notice,'这一天没有已保存的四科或班务任务。请先保存，或选择其他日期。');
+      return {tasks,notice};
     }
     const path=date=>directory+'/'+date+'.json';
     async function read(a,date){
@@ -3301,23 +3343,45 @@ window.Views = (function () {
       return {packet:validate(packet,date),sha:obj.sha};
     }
     function summary(packet,status=[]){
-      return hmKinds.map((k,i)=>{
+      return cloudKinds.map((k,i)=>{
         const rows=packet.tasks.map((t,j)=>t.course===k?`<div class="hc-task"><span>${esc(status[j]||hmLabels[hmTypes.indexOf(t.kind)])}</span>${esc(t.text)}${t.kind!=='student'&&status[j]?'<small> · '+hmLabels[hmTypes.indexOf(t.kind)]+'</small>':''}${t.due?'<small> · '+esc(t.due)+' 截止</small>':''}</div>`:'').join('');
         return rows?`<div class="hm-title"><b>${labels[i]}</b></div>${rows}`:'';
       }).join('');
     }
     async function send(a,date,courses){
-      const packet=await collect(date,courses),previous=await read(a,date);
-      const same=previous && JSON.stringify(packet)===JSON.stringify(previous.packet);
+      const {tasks,notice}=await collect(date,courses),previous=await read(a,date);
+      const alreadySent=notice&&previous?.packet.tasks.some(t=>t.id===notice.id&&t.text===notice.text);
+      const select=include=>({schema:'hm-day-1',date,tasks:include&&notice?[...tasks,notice]:tasks});
       sheet(`<h2>发送到 Pad</h2>
-        <p class="hint">${date} · ${packet.tasks.length} 条 · ${esc(a.repo)}</p>
-        <div class="hc-info">仅发送下方任务。截图、老师原文和勾选进度留在本机。GitHub 会保留提交历史。</div>
-        ${same?'<p class="hm-state">云端已有相同内容，Pad 可直接收取。</p>':previous?'<div class="hm-note">云端当天已有 '+previous.packet.tasks.length+' 条。发送会替换这一天的云端清单，Pad 已收取的任务不会自动删除。</div>':''}
-        ${summary(packet)}
-        <div class="sheet-actions hm-bottom"><button class="btn ghost" id="hc-close">${same?'完成':'取消'}</button>
-        ${same?'':'<button id="hc-push" class="btn primary">'+(previous?'更新云端清单':'确认发送')+'</button>'}</div>`,$=>{
+        <p class="hint">${date} · <b id="hc-count"></b> · ${esc(a.repo)}</p>
+        ${notice?`<div class="hc-info hc-notice">
+          <label for="hc-include"><input type="checkbox" id="hc-include" ${alreadySent?'checked':''}>将这段班务原文作为提醒发送</label>
+          <div class="hc-notice-text">${esc(notice.text)}</div>
+          <small id="hc-notice-state"></small></div>`:''}
+        <div class="hc-info">只发送清单中的内容。截图、未选原文和勾选进度留在本机。GitHub 会保留提交历史。</div>
+        <div id="hc-status"></div><div id="hc-summary"></div>
+        <div class="sheet-actions hm-bottom"><button class="btn ghost" id="hc-close">取消</button>
+        <button id="hc-push" class="btn primary">确认发送</button></div>`,$=>{
+        const opt=$('#hc-include'),push=$('#hc-push');
+        function refresh(){
+          const packet=select(opt?.checked);
+          const same=previous&&JSON.stringify(packet)===JSON.stringify(previous.packet);
+          const empty=!packet.tasks.length;
+          if(opt)$('#hc-notice-state').textContent=opt.checked?'已加入下方清单，请核对内容。':'未勾选，这段文字仅保存在手机。';
+          $('#hc-count').textContent='共 '+packet.tasks.length+' 条';
+          $('#hc-summary').innerHTML=summary(packet);
+          $('#hc-status').innerHTML=empty?'<p class="hm-note">请先勾选班务提醒，或添加清单任务。</p>':
+            same?'<p class="hm-state">云端已有相同内容，Pad 可直接收取。</p>':
+            previous?'<div class="hm-note">云端当天已有 '+previous.packet.tasks.length+' 条。发送会替换这一天的云端清单，Pad 已收取的任务不会自动删除。</div>':'';
+          $('#hc-close').textContent=same?'完成':'取消';
+          push.hidden=!!same;push.disabled=!!same||empty;
+          push.textContent=previous?'更新云端清单':'确认发送';
+        }
+        if(opt)opt.onchange=refresh;
+        refresh();
         $('#hc-close').onclick=UI.closeSheet;
-        if(!same)$('#hc-push').onclick=()=>run('正在发送并回读…',async()=>{
+        push.onclick=()=>run('正在发送并回读…',async()=>{
+          const packet=validate(select(opt?.checked),date);
           check((await account())?.token===a.token,'设备连接已变更，请重新打开。');
           await verify(a);
           const content=btoa(Array.from(encode(JSON.stringify(packet)),b=>String.fromCharCode(b)).join(''));
@@ -3328,11 +3392,20 @@ window.Views = (function () {
         });
       });
     }
+    // A new Pad may not have a class course. Preview never changes local data.
+    // Create the course and daily records together only on confirmation.
     // Match independent devices by course type. Local flags are authoritative.
     async function plan(packet,courses){
       await hmWrites;
       const records=[],status=[],map=new Map(),dirty=new Set();
-      let added=0,changed=0;
+      let added=0,changed=0,newCourse=null;
+      if(packet.tasks.some(t=>t.course==='class')&&!courses.some(c=>courseKind(c)==='class')){
+        const all=await Store.getCourses(state.grade.id,true);
+        check(!all.some(c=>courseKind(c)==='class'),'班务课程已归档或刚刚变更，请先检查课程设置后重新收取。');
+        newCourse={id:Store.uid('c'),gradeId:state.grade.id,type:'other',name:'班务',teacherName:'',
+          sortOrder:all.length,archived:false,createdAt:Date.now()};
+        courses=[...courses,newCourse];
+      }
       for(const item of packet.tasks){
         const c=courseFor(courses,item.course);
         if(!map.has(c.id)){
@@ -3362,7 +3435,7 @@ window.Views = (function () {
         dirty.add(c.id);
       }
       for(const id of dirty)records.push(map.get(id));
-      return {records,status,added,changed};
+      return {records,status,added,changed,newCourse};
     }
     async function receive(a,dates,date,courses){
       const result=await read(a,date);
@@ -3374,6 +3447,7 @@ window.Views = (function () {
         <div class="hc-info">${esc(state.grade.name)} · 共 ${status.length} 条　新增 ${added}　更新 ${changed}　保留 ${status.length-n}
           <br>${n?'保留本机其他任务和已有进度，不再调用 AI。':'本机已有这些任务，无需重复导入。'}</div>
         ${changed?'<div class="hm-note">标有「更新」的任务会按手机内容修改，请核对已完成或签字的项目。手机删除的任务会留在本机。</div>':''}
+        ${preview.newCourse?'<div class="hm-state">确认收取后，将在当前年级添加「班务」课程。</div>':''}
         ${summary(packet,status)}
         <div class="sheet-actions hm-bottom"><button class="btn ghost" id="hc-close">取消</button>
         <button class="btn primary" id="hc-take">${n?'确认收取 '+n+' 条':'查看当天作业'}</button></div>`,$=>{
@@ -3388,7 +3462,7 @@ window.Views = (function () {
             const fresh=await plan(packet,courses);
             check(JSON.stringify(fresh.status)===JSON.stringify(status),'本机任务已变化，请重新收取。');
             fresh.records.forEach(rec=>rec.updatedAt=Date.now());
-            await DB.bulkPut('dailyRecords',fresh.records,true);
+            await DB.saveCloudDay(fresh.records,fresh.newCourse);
           }
           state.date=date;
           const d=Store.fromKey(date);
@@ -3410,7 +3484,7 @@ window.Views = (function () {
       const list=await api(a,directory+'?ref=main',null,true);
       const dates=(Array.isArray(list)?list:[]).filter(o=>o.type==='file'&&/^\d{4}-\d\d-\d\d\.json$/.test(o.name))
         .map(o=>o.name.slice(0,10)).filter(validDate).sort().reverse();
-      check(dates.length,'还没有四科作业。请先在手机上保存拆分结果，点击「发送到 Pad」。');
+      check(dates.length,'云端还没有作业。请先在手机上保存任务，点击「发送到 Pad」。');
       await receive(a,dates,dates.includes(date)?date:dates[0],courses);
     }
     return {setup,open:role=>run('正在读取云端作业…',()=>start(role))};

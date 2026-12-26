@@ -1,7 +1,7 @@
 /* service-worker.js — 扁平版：css 和 js 都已内联进 index.html，
    所以只需要缓存页面本身、manifest 和图标。 */
 
-var VERSION = 'hm-v1.9.0'; // 与 index.html 内的版本号保持一致
+var VERSION = 'hm-v1.9.1'; // 与 index.html 内的版本号保持一致
 var SCOPE = self.registration ? new URL(self.registration.scope).pathname : './';
 
 var ASSETS = [
